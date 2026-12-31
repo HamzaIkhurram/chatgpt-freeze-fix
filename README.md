@@ -4,6 +4,8 @@
 
 A small Chrome extension that stops animated ChatGPT widgets from freezing your chat.
 
+It only helps with replies that contain an animated widget. It does not speed up very long chats or slow servers.
+
 **It collects nothing, sends nothing and stores nothing.** It asks for no extra permissions and runs only on `chatgpt.com`. [See how to check that yourself.](PRIVACY.md)
 
 > Unofficial and temporary. Not affiliated with or endorsed by OpenAI.
