@@ -37,13 +37,14 @@ A redraw can take about as long as the gap between updates. After one hiccup, ol
 | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | Old updates pile up                                         | Applies everything that is waiting in one go, with a single redraw                                                       |
 | Sliders lag behind and keep moving after you stop           | Skips the redraws for old positions, so the widget goes straight to the newest one                                       |
+| A fast slider move looks like a jump, or like nothing       | Draws a few positions on the way, so you see the widget sweep round. It settles about a tenth of a second later          |
 | Heavy widgets get in the way when you type, click or scroll | Widgets you aren't using share 40% of the page's time until you stop. The rest of the time, animations run at full speed |
 | Widgets you can't see keep redrawing                        | They take turns, with one redraw a second between them                                                                   |
 | Late clicks and slider moves are rejected without a trace   | Tries them again. They never ran, so they can't act twice                                                                |
 
 ## Limits
 
-- Each redraw is as heavy as before. A slider in a very heavy widget still trails your pointer by about one redraw.
+- Each redraw is as heavy as before. A slider in a very heavy widget still trails your pointer by about one redraw, and a fast move shows a few steps, not a fluid motion.
 - While you are only watching, a heavy animation can keep the page as busy as it does without the extension. It just can't fall behind.
 - It depends on how ChatGPT works internally, so a ChatGPT update can stop it working.
 - A repeated click isn't a real one to ChatGPT, so it may refuse actions that need a real click.

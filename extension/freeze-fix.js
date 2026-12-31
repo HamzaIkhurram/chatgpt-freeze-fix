@@ -20,6 +20,10 @@
   const PICTURE_SETTLE_MS = 50;
   const PROBE_INTERVAL_MS = 500;
   const MAX_PROBES = 6;
+  /** How far a widget moves in one redraw of a sweep, as a share of the slider's length. */
+  const SWEEP_STEP = 0.25;
+  const MAX_SWEEP_MS = 250;
+  const PICTURE_SWAP_MS = 8;
 
   /** Chrome gives the mouse this ID, and it always exists, even with no button pressed. */
   const MOUSE_POINTER_ID = 1;
@@ -116,6 +120,7 @@
   /** Only the last position of a drag matters, so that is the one to repeat. */
   class SliderDrag {
     #slider;
+    #width;
     #event;
     #target;
 
@@ -125,15 +130,23 @@
 
     constructor(slider, event) {
       this.#slider = slider;
+      this.#width = slider.getBoundingClientRect().width;
       this.widget = widgetAt(slider);
-      this.moveTo(event);
+      this.#remember(event);
     }
 
     moveTo(event) {
-      this.#event = event;
-      this.#target = event.target;
-      this.madeAt = performance.now();
-      this.retriesLeft = MAX_RETRIES;
+      const from = this.#event;
+      this.#remember(event);
+      this.#retrace(from, event);
+    }
+
+    /** How far along the slider a value is, from 0 to 1. */
+    progressOf(value) {
+      const thumb = this.#slider.querySelector(SLIDER_THUMB_SELECTOR);
+      const min = Number(thumb?.getAttribute("aria-valuemin"));
+      const max = Number(thumb?.getAttribute("aria-valuemax"));
+      return (value - min) / (max - min);
     }
 
     repeat() {
@@ -141,6 +154,31 @@
         this.#target.dispatchEvent(new PointerEvent("pointermove", this.#event));
       } else {
         this.#press();
+      }
+    }
+
+    #remember(event) {
+      this.#event = event;
+      this.#target = event.target;
+      this.madeAt = performance.now();
+      this.retriesLeft = MAX_RETRIES;
+    }
+
+    /**
+     * While the page is busy, Chrome merges the pointer's moves into one, so a fast drag arrives as
+     * little more than its two ends. This also moves the slider to the places in between.
+     */
+    #retrace(from, to) {
+      const { target, pointerId, pointerType, buttons } = to;
+      let lastX = from.clientX;
+      for (const { clientX, clientY, timeStamp } of to.getCoalescedEvents().slice(0, -1)) {
+        const isStep = Math.abs(clientX - lastX) >= this.#width * SWEEP_STEP;
+        if (!isStep || to.timeStamp - timeStamp > MAX_SWEEP_MS) continue;
+        lastX = clientX;
+        const pointer = { pointerId, pointerType, buttons, clientX, clientY };
+        target.dispatchEvent(
+          new PointerEvent("pointermove", { bubbles: true, cancelable: true, ...pointer }),
+        );
       }
     }
 
@@ -157,8 +195,11 @@
       };
       // Pressing the thumb itself only focuses it. Pressing next to it moves it there.
       const track = this.#slider.querySelector(SLIDER_THUMB_SELECTOR)?.parentElement;
+      const focused = document.activeElement;
       track?.dispatchEvent(new PointerEvent("pointerdown", { ...press, buttons: 1 }));
       track?.dispatchEvent(new PointerEvent("pointerup", press));
+      // The slider takes the focus, but the user may be typing somewhere else by now.
+      focused?.focus({ preventScroll: true });
     }
   }
 
@@ -168,6 +209,7 @@
     #triggers = [];
     #sending = null;
     #drag = null;
+    #isDragging = false;
 
     constructor(links) {
       this.#links = links;
@@ -175,14 +217,16 @@
 
     press(event) {
       const slider = event.target.closest?.(SLIDER_SELECTOR);
-      this.#drag = slider ? new SliderDrag(slider, event) : null;
-      this.#send(this.#drag);
+      this.#isDragging = Boolean(slider);
+      // Pressing something else leaves the last drag alone, as its end may still need repeating.
+      if (slider) this.#drag = new SliderDrag(slider, event);
+      this.#send(slider ? this.#drag : null);
     }
 
     move(event) {
-      const isDragging = this.#drag && event.target.hasPointerCapture?.(event.pointerId);
-      if (isDragging) this.#drag.moveTo(event);
+      const isDragging = this.#isDragging && event.target.hasPointerCapture?.(event.pointerId);
       this.#send(isDragging ? this.#drag : null);
+      if (isDragging) this.#drag.moveTo(event);
     }
 
     click(event) {
@@ -198,16 +242,33 @@
       if (!this.#sending) return;
       if (this.#sending.widget) this.#links.set(port, this.#sending.widget);
       this.#triggers = this.#triggers.filter(({ input }) => this.#isRecent(input));
-      const callback = triggeredCallback(message);
-      this.#triggers.push({ port, requestId: message.id, callback, input: this.#sending });
+      this.#triggers.push({
+        port,
+        requestId: message.id,
+        callback: triggeredCallback(message),
+        input: this.#sending,
+        progress: this.#sending.progressOf?.(message.data?.args?.[0]),
+        sentAt: performance.now(),
+      });
+    }
+
+    /** Returns the slider move that a response answers, or null if it answers something else. */
+    findMove(port, requestId) {
+      const trigger = this.#findTrigger(port, requestId);
+      return trigger?.input instanceof SliderDrag ? trigger : null;
     }
 
     settle(port, requestId, expired) {
-      const isAnswered = (trigger) => trigger.port === port && trigger.requestId === requestId;
-      const answered = this.#triggers.find(isAnswered);
+      const answered = this.#findTrigger(port, requestId);
       if (!answered) return;
       this.#triggers = this.#triggers.filter((trigger) => trigger !== answered);
       if (answered.callback === expired) this.#retry(answered.input);
+    }
+
+    #findTrigger(port, requestId) {
+      return this.#triggers.find(
+        (trigger) => trigger.port === port && trigger.requestId === requestId,
+      );
     }
 
     async #retry(input) {
@@ -240,12 +301,13 @@
    * Resolves to how long the page took to draw, without the idle wait for the next frame.
    * A hidden tab never paints, so its timing says nothing about the cost and the result is null.
    */
-  const measureRender = async (render) => {
+  const measureRender = async (render, settle) => {
     const startedHidden = document.hidden;
     const startedAt = performance.now();
     render();
     await wait(0);
     const renderCost = elapsedSince(startedAt);
+    await settle();
 
     const frame = nextFrame().then(async () => {
       const paintStartedAt = performance.now();
@@ -279,19 +341,23 @@
   /** Holds a widget's messages, so the page can take in all that are waiting and draw once. */
   class MessageGate {
     #deliver;
+    #findMove;
     #scheduler;
     #held = [];
+    #shownProgress = null;
     #lastCost = Infinity;
 
     port;
+    isSweeping = false;
     isOffscreen = false;
     lastDrawnAt = -Infinity;
     lastProbedAt = -Infinity;
     probesLeft = MAX_PROBES;
 
-    constructor(port, deliver, scheduler) {
+    constructor(port, { deliver, findMove, scheduler }) {
       this.port = port;
       this.#deliver = deliver;
+      this.#findMove = findMove;
       this.#scheduler = scheduler;
     }
 
@@ -311,7 +377,13 @@
     /** Snapshots are edits, so all are delivered. In one task, the page draws them only once. */
     flush() {
       const events = this.#held;
+      const rest = events.splice(this.#countForOneRedraw());
       this.dispose();
+      this.isSweeping = rest.length > 0;
+      if (this.isSweeping) {
+        this.#held = rest;
+        this.#scheduler.add(this);
+      }
       for (const event of events) {
         try {
           this.#deliver(event);
@@ -319,6 +391,26 @@
           reportError(error);
         }
       }
+    }
+
+    /**
+     * Going straight to the end of a fast slider move looks like a jump, or like nothing at all if
+     * both ends look the same, such as 0 and 360 degrees. So a long move takes a few redraws, unless
+     * it is getting old or the page is waiting for something else, such as the answer to a click.
+     */
+    #countForOneRedraw() {
+      const answers = this.#held.flatMap(({ data }, index) =>
+        isSnapshot(data) ? [] : [{ move: this.#findMove(data.id), count: index + 1 }],
+      );
+      const isRejected = ({ count }) => expiredCallback(this.#held[count - 2]?.data.data?.error);
+      const isStep = (answer) =>
+        Math.abs(answer.move.progress - this.#shownProgress) >= SWEEP_STEP &&
+        elapsedSince(answer.move.sentAt) < MAX_SWEEP_MS &&
+        !isRejected(answer);
+      const isOnlySliding = answers.every(({ move }) => move !== null);
+      const step = isOnlySliding ? answers.find(isStep) : undefined;
+      this.#shownProgress = (step ?? answers.at(-1))?.move?.progress ?? this.#shownProgress;
+      return step?.count ?? this.#held.length;
     }
 
     dispose() {
@@ -434,7 +526,9 @@
     async #redraw(gate) {
       const startedAt = performance.now();
       gate.lastDrawnAt = startedAt;
-      const cost = await measureRender(() => gate.flush());
+      // ChatGPT swaps a picture in just after the redraw, so a step could be over before it shows.
+      const settle = () => gate.isSweeping && wait(PICTURE_SWAP_MS);
+      const cost = await measureRender(() => gate.flush(), settle);
       if (cost !== null) {
         this.#restUntil = startedAt + gate.typicalCost(cost) / MAX_SHARE_WHILE_USER_IS_BUSY;
       }
@@ -493,7 +587,8 @@
         }
       }
     };
-    const gate = new MessageGate(port, deliver, scheduler);
+    const findMove = (requestId) => inputs.findMove(port, requestId);
+    const gate = new MessageGate(port, { deliver, findMove, scheduler });
     return { gate, handler: (event) => gate.push(event) };
   };
 
