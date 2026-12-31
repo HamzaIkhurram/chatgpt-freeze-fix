@@ -133,6 +133,17 @@ describe("with the extension", { concurrency: MAX_BROWSERS }, () => {
     assert.equal(await chat.sliderValue(), 217);
   });
 
+  scenario("a widget sweeps through a fast slider move", { withExtension: true }, async (chat) => {
+    const values = await chat.flickSlider();
+    const between = values.filter((value) => value > 50 && value < 250);
+    assert.ok(between.length >= 2, `only drew ${values}`);
+    assert.deepEqual(
+      values,
+      values.toSorted((a, b) => a - b),
+    );
+    assert.equal(await chat.sliderValue(), 300);
+  });
+
   scenario(
     "a heavy neighbour makes way for a slider",
     { withExtension: true, widgets: 2 },
@@ -158,6 +169,17 @@ describe("with the extension", { concurrency: MAX_BROWSERS }, () => {
       },
     );
   }
+
+  scenario(
+    "a rejected slider move counts when something else is clicked at once",
+    { withExtension: true },
+    async (chat) => {
+      await chat.moveSlider({ to: 200, rejections: 2, release: true, thenClick: true });
+      assert.equal(await chat.sliderValue(), 200);
+      assert.equal(await chat.toggles(), 1);
+      assert.equal(await chat.evaluate(() => document.activeElement.className), "toggle");
+    },
+  );
 
   for (const propagateErrors of [false, true]) {
     const report = propagateErrors ? "response" : "snapshot";

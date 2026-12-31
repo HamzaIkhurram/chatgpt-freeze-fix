@@ -14,10 +14,11 @@ const TOGGLE_LABEL = { x: 70, y: 220 };
 const TOGGLE_ICON = { x: 20, y: 220 };
 const HINT = { x: 170, y: 220 };
 const DOT = { x: 270, y: 220 };
-const SLIDER = { left: 350, y: 220 };
+const SLIDER = { left: 350, y: 220, length: 300 };
 const EMPTY_SPACE = { x: 400, y: 500 };
 const MOVE_INTERVAL_MS = 8;
 const MOVES_PER_SWEEP = 25;
+const MOVES_PER_FLICK = 10;
 const KEY_INTERVAL_MS = 100;
 const CLICK_SETTLE_MS = 700;
 const POLL_INTERVAL_MS = 20;
@@ -124,8 +125,25 @@ export class ChatPage {
     return this.#redrawsUntilSettled();
   }
 
+  /** Moves the slider from end to end in under a tenth of a second. Returns the values drawn. */
+  async flickSlider() {
+    const { mouse } = this.#page;
+    await mouse.move(SLIDER.left, SLIDER.y);
+    await mouse.down();
+    await sleep(CLICK_SETTLE_MS);
+    const drawn = this.#drawnValues();
+    const moves = [];
+    for (let step = 1; step <= MOVES_PER_FLICK; step += 1) {
+      const value = Math.round((SLIDER.length * step) / MOVES_PER_FLICK);
+      moves.push(mouse.move(SLIDER.left + value, SLIDER.y));
+      await sleep(MOVE_INTERVAL_MS);
+    }
+    await Promise.all(moves);
+    return drawn;
+  }
+
   /** Moves the slider once. The sandbox rejects the first few attempts. */
-  async moveSlider({ to, rejections, release }) {
+  async moveSlider({ to, rejections, release, thenClick = false }) {
     const { mouse } = this.#page;
     await mouse.move(SLIDER.left + to / 2, SLIDER.y);
     await mouse.down();
@@ -133,6 +151,7 @@ export class ChatPage {
     await this.evaluate((count) => (window.widgets[0].staleMoves = count), rejections);
     await mouse.move(SLIDER.left + to, SLIDER.y);
     if (release) await mouse.up();
+    if (thenClick) await mouse.click(TOGGLE_LABEL.x, TOGGLE_LABEL.y);
     await sleep(CLICK_SETTLE_MS);
   }
 
@@ -218,18 +237,23 @@ export class ChatPage {
   }
 
   /** How often the slider's value still changes on screen although the pointer has stopped. */
-  #redrawsUntilSettled() {
+  async #redrawsUntilSettled() {
+    return (await this.#drawnValues()).length;
+  }
+
+  /** Every new value the slider's widget draws from now on, until it has had time to settle. */
+  #drawnValues() {
     return this.evaluate(async (duration) => {
       const [widget] = window.widgets;
       const end = performance.now() + duration;
-      let changes = 0;
+      const values = [];
       let { value } = widget;
       while (performance.now() < end) {
         await new Promise((resolve) => setTimeout(resolve, 0));
-        if (widget.value !== value) changes += 1;
+        if (widget.value !== value) values.push(widget.value);
         value = widget.value;
       }
-      return changes;
+      return values;
     }, CLICK_SETTLE_MS);
   }
 

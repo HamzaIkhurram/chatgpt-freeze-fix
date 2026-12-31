@@ -25,7 +25,8 @@ flowchart LR
 
 ## Rules the code keeps
 
-- **Updates can't pile up.** The next redraw starts only after the page has painted the last one, and it takes in everything that arrived meanwhile.
+- **Updates can't pile up.** The next redraw starts only after the page has painted the last one, and it takes in everything that arrived meanwhile. The only exception is a sweep, which is short.
+- **A fast slider move is drawn as a sweep.** Drawing only its end would look like a jump, or like nothing at all from 0 to 360 degrees. So a widget moves about a quarter of the slider's length per redraw. Chrome merges pointer moves while the page is busy, so the places in between are taken from the merged event and sent to the slider too. A position older than 250 ms is skipped, and a waiting click ends the sweep at once, so a sweep can't become a new backlog.
 - **No update is dropped.** Each one holds only what changed, so skipping one would corrupt the widget. Delivering several in one task is enough, because React then draws once.
 - **Order never changes.** The sandbox answers each slider move or click right after its update. ChatGPT's slider returns to the sandbox's value when its last move is answered, so an answer that overtook its update would make the slider jump back. An answer waits for the updates before it, and that widget then draws next.
 - **Animations run at full speed while you only watch.** Slowing them would make them stutter with nothing gained.
@@ -33,6 +34,6 @@ flowchart LR
 - **The widget you are using always goes first.** Dragging counts as using it, but just passing over it doesn't. While you drag inside a very heavy widget, the others get about one redraw a second.
 - **Widgets you can't see share one redraw a second.** They still get their turn beside a heavy animation, so their updates don't pile up either.
 - **A widget is only slowed down for being off-screen once it is known which one it is.** Nothing on the page links a port to its widget. The link comes from the first click or drag, or from a short check: all widgets stand still for about a tenth of a second while one redraws, and the same widget has to change twice. Until then it runs at full speed.
-- **A click or slider move runs at most once.** Only those rejected with `Unknown DIL sandbox function` are repeated, and those never ran. Each rejection is matched to its input by request ID, so another failed action cannot repeat it. Only the last position of a slider is repeated. There are at most three tries within two seconds.
+- **A click or slider move runs at most once.** Only those rejected with `Unknown DIL sandbox function` are repeated, and those never ran. Each rejection is matched to its input by request ID, so another failed action cannot repeat it. Only the last position of a slider is repeated, even if you have clicked something else by then. There are at most three tries within two seconds.
 
 Every limit is a named constant at the top of the script.
