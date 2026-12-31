@@ -6,25 +6,35 @@
   window[INSTALLED] = true;
 
   const WIDGET_SELECTOR = "[data-dil-response]";
+  const SLIDER_SELECTOR = '[data-d-component="slider"]';
+  const SLIDER_THUMB_SELECTOR = '[role="slider"]';
   const EXPIRED_CALLBACK_ERROR = /^Unknown DIL sandbox function (\d+)/;
 
-  const MAX_MAIN_THREAD_SHARE = 0.4;
+  const MAX_SHARE_WHILE_USER_IS_BUSY = 0.4;
   const BACKGROUND_INTERVAL_MS = 1000;
   const PAINT_TIMEOUT_MS = 1000;
   const INTERACTION_WINDOW_MS = 500;
   const SCROLL_SETTLE_MS = 150;
-  const CLICK_RETRY_WINDOW_MS = 2000;
-  const MAX_CLICK_RETRIES = 3;
-  const MAX_SAMPLED_CHANGES = 20;
+  const RETRY_WINDOW_MS = 2000;
+  const MAX_RETRIES = 3;
+  const PICTURE_SETTLE_MS = 50;
+  const PROBE_INTERVAL_MS = 500;
+  const MAX_PROBES = 6;
+
+  /** Chrome gives the mouse this ID, and it always exists, even with no button pressed. */
+  const MOUSE_POINTER_ID = 1;
 
   const PASSIVE_CAPTURE = { capture: true, passive: true };
 
   const elapsedSince = (time) => performance.now() - time;
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const nextPaint = () =>
-    new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+  const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+  const nextPaint = () => nextFrame().then(() => wait(0));
 
-  const widgetAt = (target) => target.closest?.(WIDGET_SELECTOR) ?? null;
+  const widgetAt = (target) => {
+    const element = target instanceof Element ? target : target.parentElement;
+    return element?.closest(WIDGET_SELECTOR) ?? null;
+  };
 
   const isWidgetMessage = (message) => message?.__oaiDilMessage === true;
   const isSnapshot = (message) => isWidgetMessage(message) && message.event === "snapshot";
@@ -34,49 +44,162 @@
   const triggeredCallback = (trigger) => String(trigger.data?.id).replace("callback_", "");
   const expiredCallback = (error) => EXPIRED_CALLBACK_ERROR.exec(error?.message)?.[1];
 
-  const isOnScreen = (node) => {
-    const element = node instanceof Element ? node : node.parentElement;
-    if (!element?.isConnected) return false;
+  const isOnScreen = (element) => {
     const { top, bottom, width, height } = element.getBoundingClientRect();
     return bottom > 0 && top < window.innerHeight && width + height > 0;
   };
 
+  /** Whether the user is doing something right now, and in which widget, if any. */
   class UserActivity {
     #widget = null;
     #lastSeenAt = -Infinity;
 
-    get widget() {
-      return elapsedSince(this.#lastSeenAt) < INTERACTION_WINDOW_MS ? this.#widget : null;
+    get isBusy() {
+      return elapsedSince(this.#lastSeenAt) < INTERACTION_WINDOW_MS;
     }
 
-    /** Returns whether the user has just turned to this widget. */
+    get widget() {
+      return this.isBusy ? this.#widget : null;
+    }
+
+    /** Returns whether the user has just turned to this widget or, for null, to the page. */
     record(widget) {
-      const isNew = widget !== this.widget;
+      const isNew = !this.isBusy || widget !== this.#widget;
       this.#widget = widget;
       this.#lastSeenAt = performance.now();
       return isNew;
     }
   }
 
-  class ClickRetrier {
-    #triggers = [];
-    #sending = null;
+  /** Which widget on the page each port draws. Nothing on the page says so directly. */
+  class WidgetLinks {
+    #widgets = new WeakMap();
+    #guesses = new WeakMap();
 
-    remember(event) {
-      const { target } = event;
-      this.#send({ event, target, clickedAt: performance.now(), retriesLeft: MAX_CLICK_RETRIES });
+    get(port) {
+      const widget = this.#widgets.get(port)?.deref();
+      return widget?.isConnected ? widget : null;
     }
 
-    /** Whatever the page sends from now on does not come from the last click. */
+    set(port, widget) {
+      this.#widgets.set(port, new WeakRef(widget));
+    }
+
+    /** Something else can change by chance, so the same widget has to turn up twice in a row. */
+    learn(port, changedWidgets) {
+      const [widget] = changedWidgets.size === 1 ? changedWidgets : [];
+      if (widget && this.#guesses.get(port)?.deref() === widget) this.set(port, widget);
+      if (widget) this.#guesses.set(port, new WeakRef(widget));
+      else this.#guesses.delete(port);
+    }
+  }
+
+  class Click {
+    #event;
+    #target;
+
+    widget;
+    madeAt = performance.now();
+    retriesLeft = MAX_RETRIES;
+
+    constructor(event) {
+      this.#event = event;
+      this.#target = event.target;
+      this.widget = widgetAt(event.target);
+    }
+
+    repeat() {
+      this.#target.dispatchEvent(new PointerEvent("click", this.#event));
+    }
+  }
+
+  /** Only the last position of a drag matters, so that is the one to repeat. */
+  class SliderDrag {
+    #slider;
+    #event;
+    #target;
+
+    widget;
+    madeAt;
+    retriesLeft;
+
+    constructor(slider, event) {
+      this.#slider = slider;
+      this.widget = widgetAt(slider);
+      this.moveTo(event);
+    }
+
+    moveTo(event) {
+      this.#event = event;
+      this.#target = event.target;
+      this.madeAt = performance.now();
+      this.retriesLeft = MAX_RETRIES;
+    }
+
+    repeat() {
+      if (this.#target.hasPointerCapture(this.#event.pointerId)) {
+        this.#target.dispatchEvent(new PointerEvent("pointermove", this.#event));
+      } else {
+        this.#press();
+      }
+    }
+
+    /** The user has let go, so moving no longer has any effect. */
+    #press() {
+      const { clientX, clientY } = this.#event;
+      const press = {
+        bubbles: true,
+        cancelable: true,
+        clientX,
+        clientY,
+        pointerId: MOUSE_POINTER_ID,
+        pointerType: "mouse",
+      };
+      // Pressing the thumb itself only focuses it. Pressing next to it moves it there.
+      const track = this.#slider.querySelector(SLIDER_THUMB_SELECTOR)?.parentElement;
+      track?.dispatchEvent(new PointerEvent("pointerdown", { ...press, buttons: 1 }));
+      track?.dispatchEvent(new PointerEvent("pointerup", press));
+    }
+  }
+
+  /** Repeats what the user did if the sandbox rejects it because the widget has already moved on. */
+  class InputRetrier {
+    #links;
+    #triggers = [];
+    #sending = null;
+    #drag = null;
+
+    constructor(links) {
+      this.#links = links;
+    }
+
+    press(event) {
+      const slider = event.target.closest?.(SLIDER_SELECTOR);
+      this.#drag = slider ? new SliderDrag(slider, event) : null;
+      this.#send(this.#drag);
+    }
+
+    move(event) {
+      const isDragging = this.#drag && event.target.hasPointerCapture?.(event.pointerId);
+      if (isDragging) this.#drag.moveTo(event);
+      this.#send(isDragging ? this.#drag : null);
+    }
+
+    click(event) {
+      this.#send(widgetAt(event.target) ? new Click(event) : null);
+    }
+
+    /** Whatever the page sends from now on does not come from the last input. */
     stopSending() {
       this.#sending = null;
     }
 
     recordTrigger(port, message) {
       if (!this.#sending) return;
-      this.#triggers = this.#triggers.filter(({ click }) => this.#isRecent(click));
+      if (this.#sending.widget) this.#links.set(port, this.#sending.widget);
+      this.#triggers = this.#triggers.filter(({ input }) => this.#isRecent(input));
       const callback = triggeredCallback(message);
-      this.#triggers.push({ port, requestId: message.id, callback, click: this.#sending });
+      this.#triggers.push({ port, requestId: message.id, callback, input: this.#sending });
     }
 
     settle(port, requestId, expired) {
@@ -84,115 +207,114 @@
       const answered = this.#triggers.find(isAnswered);
       if (!answered) return;
       this.#triggers = this.#triggers.filter((trigger) => trigger !== answered);
-      if (answered.callback === expired) this.#retry(answered.click);
+      if (answered.callback === expired) this.#retry(answered.input);
     }
 
-    async #retry(click) {
-      if (click.retriesLeft === 0) return;
-      click.retriesLeft -= 1;
+    async #retry(input) {
+      if (input.retriesLeft === 0) return;
+      input.retriesLeft -= 1;
       await nextPaint();
-      if (!this.#isRecent(click) || !click.target.isConnected) return;
-      this.#send(click);
-      click.target.dispatchEvent(new PointerEvent("click", click.event));
+      if (!this.#isRecent(input) || this.#isSuperseded(input)) return;
+      this.#send(input);
+      input.repeat();
     }
 
-    #send(click) {
-      this.#sending = click;
+    #isSuperseded(input) {
+      const isOldDrag = input instanceof SliderDrag && input !== this.#drag;
+      return isOldDrag || this.#triggers.some((trigger) => trigger.input === input);
+    }
+
+    #send(input) {
+      this.#sending = input;
       setTimeout(() => {
-        if (this.#sending === click) this.stopSending();
+        if (this.#sending === input) this.stopSending();
       }, 0);
     }
 
-    #isRecent(click) {
-      return elapsedSince(click.clickedAt) < CLICK_RETRY_WINDOW_MS;
+    #isRecent(input) {
+      return elapsedSince(input.madeAt) < RETRY_WINDOW_MS;
     }
   }
 
-  class RenderMeasurement {
-    #startedAt = performance.now();
-    #startedHidden = document.hidden;
-    #changedNodes = [];
-    #observer = new MutationObserver((mutations) => this.#sample(mutations));
+  /**
+   * Resolves to how long the page took to draw, without the idle wait for the next frame.
+   * A hidden tab never paints, so its timing says nothing about the cost and the result is null.
+   */
+  const measureRender = async (render) => {
+    const startedHidden = document.hidden;
+    const startedAt = performance.now();
+    render();
+    await wait(0);
+    const renderCost = elapsedSince(startedAt);
 
-    constructor() {
-      for (const widget of document.querySelectorAll(WIDGET_SELECTOR)) {
-        this.#observer.observe(widget, {
-          subtree: true,
-          childList: true,
-          attributes: true,
-          characterData: true,
-        });
-      }
-    }
+    const frame = nextFrame().then(async () => {
+      const paintStartedAt = performance.now();
+      await wait(0);
+      return elapsedSince(paintStartedAt);
+    });
+    const paintCost = await Promise.race([frame, wait(PAINT_TIMEOUT_MS)]);
+    const isTimed = paintCost !== undefined && !startedHidden && !document.hidden;
+    return isTimed ? renderCost + paintCost : null;
+  };
 
-    finish() {
-      this.#observer.disconnect();
-      // A hidden tab never paints, so its timing says nothing about the cost.
-      const isTimed = !this.#startedHidden && !document.hidden;
-      return {
-        cost: isTimed ? elapsedSince(this.#startedAt) : null,
-        changedNodes: this.#changedNodes,
-      };
-    }
+  /** Resolves to the widgets that change while the page draws and shortly after. */
+  const findChangedWidgets = async (draw) => {
+    const widgets = new Set();
+    const observer = new MutationObserver((mutations) => {
+      for (const { target } of mutations) widgets.add(widgetAt(target));
+    });
+    observer.observe(document, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      characterData: true,
+    });
+    await draw();
+    await wait(PICTURE_SETTLE_MS);
+    observer.disconnect();
+    widgets.delete(null);
+    return widgets;
+  };
 
-    #sample(mutations) {
-      const remaining = MAX_SAMPLED_CHANGES - this.#changedNodes.length;
-      this.#changedNodes.push(...mutations.slice(0, remaining).map(({ target }) => target));
-    }
-  }
-
-  /** Where on the page a widget last changed something. Weak, so closed chats can be freed. */
-  class Footprint {
-    #nodes = [];
-
-    update(changedNodes) {
-      if (changedNodes.length > 0) this.#nodes = changedNodes.map((node) => new WeakRef(node));
-    }
-
-    isOffscreen() {
-      return this.#isKnown && !this.#some(isOnScreen);
-    }
-
-    isInside(widget) {
-      return !this.#isKnown || this.#some((node) => widget.contains(node));
-    }
-
-    get #isKnown() {
-      return this.#nodes.length > 0;
-    }
-
-    #some(test) {
-      return this.#nodes.map((node) => node.deref()).some((node) => node && test(node));
-    }
-  }
-
-  class SnapshotGate {
+  /** Holds a widget's messages, so the page can take in all that are waiting and draw once. */
+  class MessageGate {
     #deliver;
     #scheduler;
     #held = [];
-    #footprint = new Footprint();
     #lastCost = Infinity;
 
+    port;
     isOffscreen = false;
     lastDrawnAt = -Infinity;
+    lastProbedAt = -Infinity;
+    probesLeft = MAX_PROBES;
 
-    constructor(deliver, scheduler) {
+    constructor(port, deliver, scheduler) {
+      this.port = port;
       this.#deliver = deliver;
       this.#scheduler = scheduler;
     }
 
-    push(snapshot) {
-      this.#held.push(snapshot);
-      this.#scheduler.add(this);
+    /** The page is waiting for more than a redraw, such as the answer to a click. */
+    get isAwaited() {
+      return this.#held.some((event) => !isSnapshot(event.data));
+    }
+
+    push(event) {
+      this.#held.push(event);
+      // An answer must not overtake the snapshots before it, but only snapshots are worth a wait.
+      const canWait = isSnapshot(event.data) || (this.#held.length > 1 && !document.hidden);
+      if (canWait) this.#scheduler.add(this);
+      else this.flush();
     }
 
     /** Snapshots are edits, so all are delivered. In one task, the page draws them only once. */
     flush() {
-      const snapshots = this.#held;
+      const events = this.#held;
       this.dispose();
-      for (const snapshot of snapshots) {
+      for (const event of events) {
         try {
-          this.#deliver(snapshot);
+          this.#deliver(event);
         } catch (error) {
           reportError(error);
         }
@@ -204,15 +326,6 @@
       this.#scheduler.remove(this);
     }
 
-    locate(changedNodes = []) {
-      this.#footprint.update(changedNodes);
-      this.isOffscreen = this.#footprint.isOffscreen();
-    }
-
-    isInside(widget) {
-      return this.#footprint.isInside(widget);
-    }
-
     /** Ignores a single slow redraw, which is usually the page being busy with something else. */
     typicalCost(cost) {
       const typical = Math.min(cost, this.#lastCost);
@@ -221,21 +334,25 @@
     }
   }
 
-  /** Draws one widget at a time, so all widgets together share one time budget. */
+  /**
+   * Draws one widget at a time and lets the page paint in between, so updates never pile up.
+   * Widgets only slow down when nobody can see them or when the user is busy with something else.
+   */
   class DrawScheduler {
     #activity;
+    #links;
     #waiting = new Set();
     #timer = null;
     #isDrawing = false;
     #restUntil = 0;
     #nextBackgroundAt = 0;
 
-    constructor(activity) {
+    constructor(activity, links) {
       this.#activity = activity;
+      this.#links = links;
     }
 
     add(gate) {
-      if (this.#waiting.has(gate)) return;
       this.#waiting.add(gate);
       this.schedule();
     }
@@ -251,7 +368,7 @@
     }
 
     relocate() {
-      this.#waiting.forEach((gate) => gate.locate());
+      this.#waiting.forEach((gate) => this.#locate(gate));
       this.schedule();
     }
 
@@ -266,42 +383,74 @@
     }
 
     #compare(a, b) {
+      if (this.#isUrgent(a) !== this.#isUrgent(b)) return this.#isUrgent(a) ? -1 : 1;
       const [dueA, dueB] = [this.#dueAt(a), this.#dueAt(b)];
       return dueA === dueB ? a.lastDrawnAt - b.lastDrawnAt : dueA - dueB;
     }
 
+    /** A time in the past means now. The longest overdue goes first, so every widget gets a turn. */
     #dueAt(gate) {
-      if (this.#isInUse(gate)) return gate.lastDrawnAt;
-      if (this.#activity.widget) return this.#nextBackgroundAt;
-      return Math.max(this.#restUntil, this.#isBackground(gate) ? this.#nextBackgroundAt : 0);
+      if (this.#isUrgent(gate)) return gate.lastDrawnAt;
+      if (this.#isUnseen(gate)) return this.#nextBackgroundAt;
+      if (!this.#activity.isBusy) return gate.lastDrawnAt;
+      return Math.min(this.#restUntil, gate.lastDrawnAt + BACKGROUND_INTERVAL_MS);
+    }
+
+    #isUrgent(gate) {
+      return this.#isInUse(gate) || gate.isAwaited;
     }
 
     #isInUse(gate) {
       const { widget } = this.#activity;
-      return !document.hidden && widget !== null && gate.isInside(widget);
+      return !document.hidden && widget !== null && widget === this.#links.get(gate.port);
     }
 
-    #isBackground(gate) {
-      if (this.#isInUse(gate)) return false;
-      return document.hidden || gate.isOffscreen || this.#activity.widget !== null;
+    #isUnseen(gate) {
+      return document.hidden || (gate.isOffscreen && !this.#isInUse(gate));
+    }
+
+    #locate(gate) {
+      const widget = this.#links.get(gate.port);
+      gate.isOffscreen = widget !== null && !isOnScreen(widget);
+    }
+
+    #shouldProbe(gate) {
+      const isLinked = this.#links.get(gate.port) !== null;
+      const isDue = gate.probesLeft > 0 && elapsedSince(gate.lastProbedAt) > PROBE_INTERVAL_MS;
+      return (
+        !isLinked && isDue && !this.#isUrgent(gate) && !this.#activity.isBusy && !document.hidden
+      );
     }
 
     async #draw(gate) {
-      const startedAt = performance.now();
-      const measurement = new RenderMeasurement();
       this.#isDrawing = true;
-      gate.lastDrawnAt = startedAt;
-      gate.flush();
-      await Promise.race([nextPaint(), wait(PAINT_TIMEOUT_MS)]);
-
-      const { cost, changedNodes } = measurement.finish();
-      gate.locate(changedNodes);
-      if (cost !== null) {
-        this.#restUntil = startedAt + gate.typicalCost(cost) / MAX_MAIN_THREAD_SHARE;
-      }
-      if (this.#isBackground(gate)) this.#nextBackgroundAt = startedAt + BACKGROUND_INTERVAL_MS;
+      if (this.#shouldProbe(gate)) await this.#probe(gate);
+      else await this.#redraw(gate);
       this.#isDrawing = false;
+      this.#locate(gate);
       this.relocate();
+    }
+
+    async #redraw(gate) {
+      const startedAt = performance.now();
+      gate.lastDrawnAt = startedAt;
+      const cost = await measureRender(() => gate.flush());
+      if (cost !== null) {
+        this.#restUntil = startedAt + gate.typicalCost(cost) / MAX_SHARE_WHILE_USER_IS_BUSY;
+      }
+      if (this.#isUnseen(gate)) this.#nextBackgroundAt = startedAt + BACKGROUND_INTERVAL_MS;
+    }
+
+    /**
+     * Redraws one widget while all others stand still, to see which one it is. ChatGPT decodes a
+     * picture before showing it, so one from an earlier redraw may still be on its way.
+     */
+    async #probe(gate) {
+      gate.probesLeft -= 1;
+      gate.lastProbedAt = performance.now();
+      await wait(PICTURE_SETTLE_MS);
+      const changedWidgets = await findChangedWidgets(() => this.#redraw(gate));
+      if (!this.#activity.isBusy) this.#links.learn(gate.port, changedWidgets);
     }
   }
 
@@ -323,36 +472,29 @@
   }
 
   const activity = new UserActivity();
-  const clicks = new ClickRetrier();
-  const scheduler = new DrawScheduler(activity);
+  const links = new WidgetLinks();
+  const inputs = new InputRetrier(links);
+  const scheduler = new DrawScheduler(activity, links);
   const subscriptions = new PortSubscriptions();
 
   const createSubscription = (port, listener) => {
-    const deliver = (event) =>
-      typeof listener === "function" ? listener.call(port, event) : listener.handleEvent(event);
-    const gate = new SnapshotGate(deliver, scheduler);
     let expired;
-
-    const handler = (event) => {
-      const message = event.data;
-      if (isSnapshot(message)) {
-        expired = expiredCallback(message.data?.error) ?? expired;
-        gate.push(event);
-        return;
-      }
-      gate.flush();
+    const deliver = (event) => {
+      const { data: message } = event;
+      if (isSnapshot(message)) expired = expiredCallback(message.data?.error) ?? expired;
       try {
-        deliver(event);
+        if (typeof listener === "function") listener.call(port, event);
+        else listener.handleEvent(event);
       } finally {
         if (isResponse(message)) {
           // The sandbox reports an expired callback in the response or in a snapshot just before it.
-          clicks.settle(port, message.id, expiredCallback(message.error) ?? expired);
+          inputs.settle(port, message.id, expiredCallback(message.error) ?? expired);
           expired = undefined;
         }
       }
     };
-
-    return { gate, handler };
+    const gate = new MessageGate(port, deliver, scheduler);
+    return { gate, handler: (event) => gate.push(event) };
   };
 
   const interceptMessagePorts = () => {
@@ -388,31 +530,34 @@
     };
 
     MessagePort.prototype.postMessage = function (message, ...rest) {
-      if (isTrigger(message)) clicks.recordTrigger(this, message);
+      if (isTrigger(message)) inputs.recordTrigger(this, message);
       return postMessage.call(this, message, ...rest);
     };
   };
 
   const watchUser = () => {
-    const followUser = ({ target }) => {
-      const widget = widgetAt(target);
-      if (widget && activity.record(widget)) scheduler.schedule();
+    const follow = (widget) => {
+      if (activity.record(widget)) scheduler.schedule();
     };
-    // Not pointerover: an animation moving under a resting pointer fires it all the time.
-    for (const type of ["pointerdown", "pointermove", "click", "keydown", "input"]) {
-      window.addEventListener(type, followUser, PASSIVE_CAPTURE);
+    for (const type of ["pointerdown", "click", "keydown", "input"]) {
+      window.addEventListener(type, ({ target }) => follow(widgetAt(target)), PASSIVE_CAPTURE);
     }
+    // Only dragging counts. Passing over a widget should not slow the others down.
+    const followDrag = ({ target, buttons }) => {
+      if (buttons !== 0) follow(widgetAt(target));
+    };
+    window.addEventListener("pointermove", followDrag, PASSIVE_CAPTURE);
+    window.addEventListener("wheel", () => follow(null), PASSIVE_CAPTURE);
 
-    for (const type of ["pointerdown", "pointerover", "pointermove", "keydown"]) {
-      window.addEventListener(type, () => clicks.stopSending(), PASSIVE_CAPTURE);
-    }
-    window.addEventListener(
-      "click",
-      (event) => {
-        if (event.isTrusted && widgetAt(event.target)) clicks.remember(event);
-      },
-      PASSIVE_CAPTURE,
-    );
+    const onUserInput = (type, listener) => {
+      const ifTrusted = (event) => event.isTrusted && listener(event);
+      window.addEventListener(type, ifTrusted, PASSIVE_CAPTURE);
+    };
+    onUserInput("pointerdown", (event) => inputs.press(event));
+    onUserInput("pointermove", (event) => inputs.move(event));
+    onUserInput("click", (event) => inputs.click(event));
+    onUserInput("pointerover", () => inputs.stopSending());
+    onUserInput("keydown", () => inputs.stopSending());
   };
 
   const watchVisibility = () => {

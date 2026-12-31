@@ -5,8 +5,10 @@ import { ChatPage } from "./chat-page.js";
 
 const STALL_MS = 3000;
 const MAX_BROWSERS = 3;
-// A redraw costs 45 ms, so 40% of the page's time is just under nine a second.
-const MAX_REDRAWS_PER_SECOND = 10;
+// The sandbox sends 20 updates a second. A redraw costs 45 ms, so 40% of the page's time is just
+// under nine redraws a second.
+const MIN_REDRAWS_AT_FULL_SPEED = 14;
+const MAX_REDRAWS_WHEN_SLOWED = 10;
 
 const scenario = (name, options, run) =>
   test(name, { timeout: 60_000 }, async () => {
@@ -55,6 +57,25 @@ describe("with the extension", { concurrency: MAX_BROWSERS }, () => {
   );
 
   scenario(
+    "an off-screen widget still gets a turn beside a heavy animation",
+    { withExtension: true, widgets: 2 },
+    async (chat) => {
+      await chat.leaveWidgets();
+      const redraws = await chat.evaluate(async () => {
+        document.querySelectorAll(".widget")[1].style.marginTop = "3000px";
+        window.dispatchEvent(new Event("scroll"));
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        const before = window.widgets.map((widget) => widget.redraws);
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+        return window.widgets.map((widget, index) => widget.redraws - before[index]);
+      });
+      const [visible, offscreen] = redraws;
+      assert.ok(visible >= 5 * MIN_REDRAWS_AT_FULL_SPEED, `${visible} redraws on screen`);
+      assert.ok(offscreen >= 3 && offscreen <= 7, `${offscreen} redraws off-screen`);
+    },
+  );
+
+  scenario(
     "a paused widget off-screen is slowed down too",
     { withExtension: true },
     async (chat) => {
@@ -66,19 +87,77 @@ describe("with the extension", { concurrency: MAX_BROWSERS }, () => {
   );
 
   scenario(
-    "several widgets share one time budget",
-    { withExtension: true, widgets: 3 },
+    "an animation the user only watches runs at full speed",
+    { withExtension: true },
     async (chat) => {
-      const redraws = await chat.redrawsPerSecond({ over: 4000 });
-      assert.ok(redraws <= MAX_REDRAWS_PER_SECOND, `${redraws} redraws a second`);
+      await chat.leaveWidgets();
+      const redraws = await chat.redrawsPerSecond({ over: 3000 });
+      assert.ok(redraws >= MIN_REDRAWS_AT_FULL_SPEED, `${redraws} redraws a second`);
     },
   );
 
-  scenario("typing a message does not speed widgets up", { withExtension: true }, async (chat) => {
-    await chat.restOnAnimation();
-    const redraws = await chat.whileTyping(() => chat.redrawsPerSecond({ over: 3000 }));
-    assert.ok(redraws <= MAX_REDRAWS_PER_SECOND, `${redraws} redraws a second`);
+  for (const widgets of [1, 3]) {
+    scenario(
+      `typing a message slows ${widgets} heavy widget(s) down`,
+      { withExtension: true, widgets },
+      async (chat) => {
+        await chat.restOnAnimation();
+        const redraws = await chat.whileTyping(() => chat.redrawsPerSecond({ over: 3000 }));
+        assert.ok(redraws <= MAX_REDRAWS_WHEN_SLOWED, `${redraws} redraws a second`);
+      },
+    );
+  }
+
+  scenario(
+    "typing a message does not slow a light widget down",
+    { withExtension: true, redrawCost: 5 },
+    async (chat) => {
+      await chat.leaveWidgets();
+      const redraws = await chat.whileTyping(() => chat.redrawsPerSecond({ over: 3000 }));
+      assert.ok(redraws >= MIN_REDRAWS_AT_FULL_SPEED, `${redraws} redraws a second`);
+    },
+  );
+
+  scenario(
+    "a click works while several heavy widgets animate",
+    { withExtension: true, widgets: 4 },
+    async (chat) => {
+      const { latency } = await chat.clickToggle({ timeout: 4000 });
+      assert.ok(latency < 1000, `click took ${latency} ms`);
+    },
+  );
+
+  scenario("a slider stops when the pointer stops", { withExtension: true }, async (chat) => {
+    const late = await chat.dragSlider({ through: [150, 20, 280, 60, 10, 290, 40, 217] });
+    assert.ok(late <= 3, `the slider kept moving ${late} times`);
+    assert.equal(await chat.sliderValue(), 217);
   });
+
+  scenario(
+    "a heavy neighbour makes way for a slider",
+    { withExtension: true, widgets: 2 },
+    async (chat) => {
+      const redraws = () => chat.evaluate(() => window.widgets.map((widget) => widget.redraws));
+      const [sliderBefore, neighbourBefore] = await redraws();
+      await chat.dragSlider({ through: [150, 20, 280, 60, 10, 290, 40, 280, 20, 217] });
+      const [slider, neighbour] = await redraws();
+      const share = (neighbour - neighbourBefore) / (slider - sliderBefore);
+      assert.ok(share < 0.6, `the neighbour got ${share} redraws for each of the slider's`);
+      assert.equal(await chat.sliderValue(), 217);
+    },
+  );
+
+  for (const release of [true, false]) {
+    const state = release ? "released" : "still held";
+    scenario(
+      `a rejected slider move counts when ${state}`,
+      { withExtension: true },
+      async (chat) => {
+        await chat.moveSlider({ to: 200, rejections: 2, release });
+        assert.equal(await chat.sliderValue(), 200);
+      },
+    );
+  }
 
   for (const propagateErrors of [false, true]) {
     const report = propagateErrors ? "response" : "snapshot";

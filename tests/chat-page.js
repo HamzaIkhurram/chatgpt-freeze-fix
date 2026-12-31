@@ -14,7 +14,10 @@ const TOGGLE_LABEL = { x: 70, y: 220 };
 const TOGGLE_ICON = { x: 20, y: 220 };
 const HINT = { x: 170, y: 220 };
 const DOT = { x: 270, y: 220 };
+const SLIDER = { left: 350, y: 220 };
 const EMPTY_SPACE = { x: 400, y: 500 };
+const MOVE_INTERVAL_MS = 8;
+const MOVES_PER_SWEEP = 25;
 const KEY_INTERVAL_MS = 100;
 const CLICK_SETTLE_MS = 700;
 const POLL_INTERVAL_MS = 20;
@@ -30,16 +33,19 @@ export class ChatPage {
   #page;
   #profile;
 
-  static async open({ withExtension, widgets = 1 }) {
+  static async open({ withExtension, widgets = 1, redrawCost }) {
     const chat = new ChatPage();
     await chat.#launch();
     try {
       if (withExtension) await chat.#installExtension();
       await chat.#serveFixtures();
       await chat.#page.goto("https://chatgpt.com/");
-      await chat.evaluate((count) => {
-        while (window.widgets.length < count) window.addWidget();
-      }, widgets);
+      await chat.evaluate(
+        ({ count, options }) => {
+          while (window.widgets.length < count) window.addWidget(options);
+        },
+        { count: widgets, options: { redrawCost } },
+      );
       await chat.#page.waitForFunction(() => window.widgets.every(({ redraws }) => redraws > 3));
       return chat;
     } catch (error) {
@@ -90,6 +96,43 @@ export class ChatPage {
       propagateErrors,
     });
     await this.#page.mouse.click(TOGGLE_ICON.x, TOGGLE_ICON.y, { clickCount: times });
+    await sleep(CLICK_SETTLE_MS);
+  }
+
+  /** The value that the widget has really drawn. */
+  sliderValue() {
+    return this.evaluate(() => window.widgets[0].value);
+  }
+
+  /** Sweeps through the values as fast as a mouse reports, without waiting for the page. */
+  async dragSlider({ through }) {
+    const { mouse } = this.#page;
+    const [start, ...stops] = through;
+    await mouse.move(SLIDER.left + start, SLIDER.y);
+    await mouse.down();
+    const moves = [];
+    let from = start;
+    for (const to of stops) {
+      for (let step = 1; step <= MOVES_PER_SWEEP; step += 1) {
+        const value = Math.round(from + ((to - from) * step) / MOVES_PER_SWEEP);
+        moves.push(mouse.move(SLIDER.left + value, SLIDER.y));
+        await sleep(MOVE_INTERVAL_MS);
+      }
+      from = to;
+    }
+    await Promise.all(moves);
+    return this.#redrawsUntilSettled();
+  }
+
+  /** Moves the slider once. The sandbox rejects the first few attempts. */
+  async moveSlider({ to, rejections, release }) {
+    const { mouse } = this.#page;
+    await mouse.move(SLIDER.left + to / 2, SLIDER.y);
+    await mouse.down();
+    await sleep(CLICK_SETTLE_MS);
+    await this.evaluate((count) => (window.widgets[0].staleMoves = count), rejections);
+    await mouse.move(SLIDER.left + to, SLIDER.y);
+    if (release) await mouse.up();
     await sleep(CLICK_SETTLE_MS);
   }
 
@@ -172,6 +215,22 @@ export class ChatPage {
       const body = await readFile(new URL(`fixtures/${file}`, import.meta.url), "utf8");
       await this.#context.route(url, (route) => route.fulfill({ contentType: "text/html", body }));
     }
+  }
+
+  /** How often the slider's value still changes on screen although the pointer has stopped. */
+  #redrawsUntilSettled() {
+    return this.evaluate(async (duration) => {
+      const [widget] = window.widgets;
+      const end = performance.now() + duration;
+      let changes = 0;
+      let { value } = widget;
+      while (performance.now() < end) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (widget.value !== value) changes += 1;
+        value = widget.value;
+      }
+      return changes;
+    }, CLICK_SETTLE_MS);
   }
 
   #redrawSample() {

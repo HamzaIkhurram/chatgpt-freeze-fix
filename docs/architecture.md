@@ -6,31 +6,33 @@ It starts before ChatGPT's own code and wraps `EventTarget.prototype.addEventLis
 
 ```mermaid
 flowchart LR
-    Sandbox[Widget sandbox] -->|update every 50 ms| Gate[SnapshotGate]
+    Sandbox[Widget sandbox] -->|update every 50 ms| Gate[MessageGate]
     Gate -->|all held updates at once| Page[ChatGPT page]
-    Page -->|click| Sandbox
+    Page -->|click or slider move| Sandbox
     Scheduler[DrawScheduler] -->|your turn| Gate
-    Sandbox -->|expired button ID| Retrier[ClickRetrier]
-    Retrier -->|click again| Page
+    Sandbox -->|expired ID| Retrier[InputRetrier]
+    Retrier -->|try again| Page
 ```
 
-| Part                | Job                                                                  |
-| ------------------- | -------------------------------------------------------------------- |
-| `SnapshotGate`      | Holds one widget's updates and delivers them together                |
-| `DrawScheduler`     | Decides which widget draws next, one at a time                       |
-| `RenderMeasurement` | Times one redraw and notes what changed                              |
-| `Footprint`         | Remembers where a widget draws, to tell if it is on screen or in use |
-| `UserActivity`      | Remembers which widget you used in the last half second              |
-| `ClickRetrier`      | Repeats a widget click that was rejected because its ID had expired  |
-| `PortSubscriptions` | Links the page's listeners to their wrapped versions for removal     |
+| Part                | Job                                                                                |
+| ------------------- | ---------------------------------------------------------------------------------- |
+| `MessageGate`       | Holds one widget's messages and delivers them together                             |
+| `DrawScheduler`     | Decides which widget draws next, one at a time                                     |
+| `WidgetLinks`       | Remembers which widget on the page each port draws                                 |
+| `UserActivity`      | Remembers what you used in the last half second: a widget, or the rest of the page |
+| `InputRetrier`      | Repeats a `Click` or `SliderDrag` that was rejected because its ID had expired     |
+| `PortSubscriptions` | Links the page's listeners to their wrapped versions for removal                   |
 
 ## Rules the code keeps
 
-- **Only widget updates are delayed.** Every other message goes straight through.
+- **Updates can't pile up.** The next redraw starts only after the page has painted the last one, and it takes in everything that arrived meanwhile.
 - **No update is dropped.** Each one holds only what changed, so skipping one would corrupt the widget. Delivering several in one task is enough, because React then draws once.
-- **Order never changes.** Held updates are delivered before any later message.
-- **A click runs at most once.** Only clicks rejected with `Unknown DIL sandbox function` are repeated, and those never ran. Each rejection is matched to its click by request ID, so another failed action cannot repeat it. There are at most three tries within two seconds.
-- **All widgets together take about 40% of the page's time** when you aren't using them. The wait after each redraw depends on how long that redraw took. Typing or clicking elsewhere on the page doesn't speed them up.
-- **A widget you are using draws at full speed.** The others then share one redraw a second.
+- **Order never changes.** The sandbox answers each slider move or click right after its update. ChatGPT's slider returns to the sandbox's value when its last move is answered, so an answer that overtook its update would make the slider jump back. An answer waits for the updates before it, and that widget then draws next.
+- **Animations run at full speed while you only watch.** Slowing them would make them stutter with nothing gained.
+- **When you type, click, scroll or use a widget, the other visible widgets share about 40% of the page's time.** The wait after each redraw depends on how long that redraw took, so light widgets don't slow down.
+- **The widget you are using always goes first.** Dragging counts as using it, but just passing over it doesn't. While you drag inside a very heavy widget, the others get about one redraw a second.
+- **Widgets you can't see share one redraw a second.** They still get their turn beside a heavy animation, so their updates don't pile up either.
+- **A widget is only slowed down for being off-screen once it is known which one it is.** Nothing on the page links a port to its widget. The link comes from the first click or drag, or from a short check: all widgets stand still for about a tenth of a second while one redraws, and the same widget has to change twice. Until then it runs at full speed.
+- **A click or slider move runs at most once.** Only those rejected with `Unknown DIL sandbox function` are repeated, and those never ran. Each rejection is matched to its input by request ID, so another failed action cannot repeat it. Only the last position of a slider is repeated. There are at most three tries within two seconds.
 
 Every limit is a named constant at the top of the script.

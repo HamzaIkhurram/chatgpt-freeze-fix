@@ -9,6 +9,10 @@
   .toggle svg { width: 40px; height: 30px; vertical-align: middle; }
   .hint { position: absolute; left: 150px; width: 50px; height: 40px; }
   .dot { position: absolute; left: 250px; width: 50px; height: 40px; }
+  .slider { position: absolute; left: 350px; width: 300px; height: 40px; }
+  .track { position: relative; display: block; height: 100%; background: silver; }
+  .thumb { position: absolute; }
+  .thumb [role="slider"] { display: block; width: 10px; height: 40px; background: black; }
   .composer { position: fixed; top: 0; left: 0; width: 200px; height: 100px; }
   .conversation { height: 4000px; }
 </style>
@@ -19,8 +23,8 @@
   // Copies how ChatGPT talks to a widget: it keeps its own reference to EventTarget's method, each
   // snapshot holds only what changed, and React draws once per task however many arrive in it.
   const { addEventListener } = EventTarget.prototype;
-  const REDRAW_COST_MS = 45;
   const EXPIRED_CALLBACK = 0;
+  const PICTURE_DECODE_MS = 20;
 
   window.widgets = [];
 
@@ -40,7 +44,7 @@
     if (element.textContent !== text) element.textContent = text;
   };
 
-  window.addWidget = () => {
+  window.addWidget = ({ redrawCost = 45 } = {}) => {
     const element = document.createElement("div");
     element.className = "widget";
     element.dataset.dilResponse = "";
@@ -48,36 +52,56 @@
       <button class="toggle"><svg><rect width="40" height="30"/></svg><span></span></button>
       <span class="hint">Hint</span>
       <strong></strong>
-      <span class="dot"></span>`;
+      <span class="dot"></span>
+      <span class="slider" data-d-component="slider">
+        <span class="track"><span class="thumb"><span role="slider"></span></span></span>
+      </span>`;
     document.querySelector(".widgets").append(element);
     const toggle = element.querySelector(".toggle");
     const label = toggle.querySelector("span");
     const clock = element.querySelector("strong");
 
     const { port1: page, port2: sandboxPort } = new MessageChannel();
-    const widget = { redraws: 0, lostUpdates: 0, label: null, toggles: 0, staleClicks: 0 };
+    const widget = {
+      redraws: 0, lostUpdates: 0, label: null, toggles: 0, staleClicks: 0, value: 0, staleMoves: 0,
+    };
     const state = {};
     let version = 0;
     let commandIndex = 0;
     let callbackId = null;
     let isDrawQueued = false;
+    let slide = null;
+
+    const track = element.querySelector(".track");
+    const moveThumb = (value) => {
+      element.querySelector(".thumb").style.left = `${value}px`;
+    };
 
     const draw = () => {
       isDrawQueued = false;
-      blockMainThread(REDRAW_COST_MS);
+      blockMainThread(redrawCost);
       callbackId = state.callbackId;
       setText(label, state.isPlaying ? "Pause" : "Play");
       if (clock.textContent !== state.time.toFixed(2)) {
         clock.textContent = state.time.toFixed(2);
-        const dot = element.querySelector(".dot");
-        dot.replaceWith(dot.cloneNode());
+        // ChatGPT decodes a new picture first, so it can appear while another widget is redrawing.
+        setTimeout(() => {
+          const dot = element.querySelector(".dot");
+          dot.replaceWith(dot.cloneNode());
+        }, PICTURE_DECODE_MS);
       }
       widget.label = label.textContent;
       widget.toggles = state.toggles;
+      widget.value = state.value;
+      if (!slide) moveThumb(state.value);
       widget.redraws += 1;
     };
 
     const receive = ({ data: message }) => {
+      if (message.kind === "response" && message.id === slide?.requestId) {
+        slide = null;
+        moveThumb(state.value);
+      }
       if (message.event !== "snapshot") return;
       widget.lostUpdates += message.data.version - version - 1;
       version = message.data.version;
@@ -88,12 +112,13 @@
     addEventListener.call(page, "message", receive);
     page.start();
 
-    const trigger = (id, propagateErrors) => {
-      const data = { id: `callback_${id}`, args: [], propagateErrors };
+    const trigger = (id, propagateErrors, args = []) => {
+      const data = { id: `callback_${id}`, args, propagateErrors };
       const requestId = `command_${commandIndex++}`;
       page.postMessage({
         __oaiDilMessage: true, kind: "command", command: "trigger", data, id: requestId,
       });
+      return requestId;
     };
     toggle.addEventListener("click", async () => {
       await null;
@@ -105,9 +130,29 @@
       trigger(EXPIRED_CALLBACK, true);
     });
 
+    // Like ChatGPT's slider, the thumb follows the pointer until the last change is answered.
+    const slideTo = async ({ clientX }) => {
+      const value = Math.round(clientX - track.getBoundingClientRect().left);
+      if (value === (slide?.value ?? state.value)) return;
+      slide = { value };
+      moveThumb(value);
+      await null;
+      const isStale = widget.staleMoves > 0;
+      if (isStale) widget.staleMoves -= 1;
+      slide.requestId = trigger(isStale ? EXPIRED_CALLBACK : callbackId, false, [value]);
+    };
+    track.addEventListener("pointerdown", (event) => {
+      event.target.setPointerCapture(event.pointerId);
+      if (event.target.role !== "slider") slideTo(event);
+    });
+    track.addEventListener("pointermove", (event) => {
+      if (event.target.hasPointerCapture(event.pointerId)) slideTo(event);
+    });
+    track.addEventListener("pointerup", ({ target, pointerId }) => {
+      if (target.hasPointerCapture(pointerId)) target.releasePointerCapture(pointerId);
+    });
+
     sandboxLoaded.then(() => sandbox.contentWindow.postMessage("connect", "*", [sandboxPort]));
     window.widgets.push(widget);
   };
-
-  window.addWidget();
 </script>

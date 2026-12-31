@@ -25,24 +25,26 @@ Needs Chrome 111 or later. Tested in Chrome on macOS.
 
 ## The problem
 
-When a ChatGPT reply contains an animated widget, the widget's code runs in a hidden sandbox. About 20 times a second, the sandbox sends the page an update, and the page redraws nearly the whole widget.
+When a ChatGPT reply contains an animated widget, the widget's code runs in a hidden sandbox. About 20 times a second, the sandbox sends the page an update, and the page redraws nearly the whole widget. Dragging a slider sends updates even faster.
 
-A redraw can take about as long as the gap between updates. After one hiccup, old updates pile up and your clicks and scrolling wait behind them. A late click can also be rejected, because the button ID it carries has already expired.
+A redraw can take about as long as the gap between updates. After one hiccup, old updates pile up and your clicks and scrolling wait behind them. A late click or slider move can also be rejected, because the ID it carries has already expired.
 
 [Read the full analysis](docs/root-cause.md), including a suggested fix for OpenAI.
 
 ## What the extension does
 
-| Problem                                  | Fix                                                                 |
-| ---------------------------------------- | ------------------------------------------------------------------- |
-| Old updates pile up                      | Applies everything that is waiting in one go, with a single redraw  |
-| Widgets use most of the page's time      | All widgets share 40% of it. One you are using runs at full speed   |
-| Widgets you can't see keep redrawing     | They take turns, with one redraw a second between them              |
-| Late clicks are rejected without a trace | Tries the rejected click again. It never ran, so it can't act twice |
+| Problem                                                     | Fix                                                                                                                      |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Old updates pile up                                         | Applies everything that is waiting in one go, with a single redraw                                                       |
+| Sliders lag behind and keep moving after you stop           | Skips the redraws for old positions, so the widget goes straight to the newest one                                       |
+| Heavy widgets get in the way when you type, click or scroll | Widgets you aren't using share 40% of the page's time until you stop. The rest of the time, animations run at full speed |
+| Widgets you can't see keep redrawing                        | They take turns, with one redraw a second between them                                                                   |
+| Late clicks and slider moves are rejected without a trace   | Tries them again. They never ran, so they can't act twice                                                                |
 
 ## Limits
 
-- Each redraw is as heavy as before. There are just fewer of them.
+- Each redraw is as heavy as before. A slider in a very heavy widget still trails your pointer by about one redraw.
+- While you are only watching, a heavy animation can keep the page as busy as it does without the extension. It just can't fall behind.
 - It depends on how ChatGPT works internally, so a ChatGPT update can stop it working.
 - A repeated click isn't a real one to ChatGPT, so it may refuse actions that need a real click.
 
