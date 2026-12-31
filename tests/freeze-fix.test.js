@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { ChatPage } from "./chat-page.js";
 
 const STALL_MS = 3000;
 const MAX_BROWSERS = 3;
+// A redraw costs 45 ms, so 40% of the page's time is just under nine a second.
+const MAX_REDRAWS_PER_SECOND = 10;
 
-const scenario = (name, { withExtension }, run) =>
+const scenario = (name, options, run) =>
   test(name, { timeout: 60_000 }, async () => {
-    const chat = await ChatPage.open({ withExtension });
+    const chat = await ChatPage.open(options);
     try {
       await run(chat);
     } finally {
@@ -51,25 +54,115 @@ describe("with the extension", { concurrency: MAX_BROWSERS }, () => {
     },
   );
 
-  scenario("stale snapshots are skipped in order", { withExtension: true }, async (chat) => {
-    const received = await chat.evaluate(async () => {
+  scenario(
+    "a paused widget off-screen is slowed down too",
+    { withExtension: true },
+    async (chat) => {
+      await chat.clickToggle({ timeout: 2000 });
+      await chat.scrollWidgetOffscreen();
+      assert.equal(await chat.toggleLabel(), "Play");
+      assert.ok((await chat.redrawsPerSecond({ over: 4000 })) <= 2);
+    },
+  );
+
+  scenario(
+    "several widgets share one time budget",
+    { withExtension: true, widgets: 3 },
+    async (chat) => {
+      const redraws = await chat.redrawsPerSecond({ over: 4000 });
+      assert.ok(redraws <= MAX_REDRAWS_PER_SECOND, `${redraws} redraws a second`);
+    },
+  );
+
+  scenario("typing a message does not speed widgets up", { withExtension: true }, async (chat) => {
+    await chat.restOnAnimation();
+    const redraws = await chat.whileTyping(() => chat.redrawsPerSecond({ over: 3000 }));
+    assert.ok(redraws <= MAX_REDRAWS_PER_SECOND, `${redraws} redraws a second`);
+  });
+
+  for (const propagateErrors of [false, true]) {
+    const report = propagateErrors ? "response" : "snapshot";
+    scenario(`a click rejected in a ${report} runs once`, { withExtension: true }, async (chat) => {
+      await chat.clickIcon({ rejections: 2, propagateErrors });
+      assert.equal(await chat.toggles(), 1);
+    });
+  }
+
+  scenario("a rejected double click runs twice", { withExtension: true }, async (chat) => {
+    await chat.clickIcon({ times: 2, rejections: 2, propagateErrors: true });
+    assert.equal(await chat.toggles(), 2);
+  });
+
+  scenario(
+    "another rejected action never repeats a click",
+    { withExtension: true },
+    async (chat) => {
+      await chat.clickToggle({ timeout: 2000 });
+      await chat.pointAtHint();
+      assert.equal(await chat.toggles(), 1);
+    },
+  );
+
+  scenario("a hidden tab slows down and recovers", { withExtension: true }, async (chat) => {
+    await chat.setHidden(true);
+    await sleep(500);
+    assert.ok((await chat.redrawsPerSecond({ over: 3000 })) <= 2);
+    await chat.setHidden(false);
+    await sleep(200);
+    assert.ok((await chat.redrawsPerSecond({ over: 1000 })) > 4);
+  });
+
+  scenario("one long stall does not stop the animation", { withExtension: true }, async (chat) => {
+    await chat.leaveWidgets();
+    const gap = await chat.evaluate(async (duration) => {
+      const [widget] = window.widgets;
+      const nextRedraw = async () => {
+        const { redraws } = widget;
+        while (widget.redraws === redraws) await new Promise((resolve) => setTimeout(resolve, 0));
+      };
+      await nextRedraw();
+      window.blockMainThread(duration);
+      const stalledUntil = performance.now();
+      await nextRedraw();
+      return performance.now() - stalledUntil;
+    }, STALL_MS);
+    assert.ok(gap < 1000, `no redraw for ${gap} ms`);
+  });
+
+  scenario("no update is lost", { withExtension: true, widgets: 2 }, async (chat) => {
+    await chat.stall(STALL_MS);
+    await chat.clickToggle({ timeout: 2000 });
+    await chat.scrollWidgetOffscreen();
+    const lost = await chat.evaluate(() => window.widgets.map(({ lostUpdates }) => lostUpdates));
+    assert.deepEqual(lost, [0, 0]);
+  });
+
+  scenario("held updates arrive together and in order", { withExtension: true }, async (chat) => {
+    const { names, tasks } = await chat.evaluate(async () => {
       const { port1, port2 } = new MessageChannel();
       const names = [];
-      port1.addEventListener("message", ({ data }) => names.push(data.name));
+      let tasks = 0;
+      let isNewTask = true;
+      port1.addEventListener("message", ({ data }) => {
+        names.push(data.name);
+        if (!isNewTask) return;
+        tasks += 1;
+        isNewTask = false;
+        queueMicrotask(() => (isNewTask = true));
+      });
       port1.start();
       for (let name = 1; name <= 20; name += 1) {
         port2.postMessage({ __oaiDilMessage: true, event: "snapshot", name });
       }
       port2.postMessage({ __oaiDilMessage: true, kind: "response", name: 21 });
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      return names;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return { names, tasks };
     });
-    assert.ok(received.length < 21, "no snapshot was skipped");
     assert.deepEqual(
-      received,
-      received.toSorted((a, b) => a - b),
+      names,
+      Array.from({ length: 21 }, (_, index) => index + 1),
     );
-    assert.deepEqual(received.slice(-2), [20, 21]);
+    assert.ok(tasks < 5, `updates arrived in ${tasks} tasks`);
   });
 
   scenario("a removed listener stops receiving", { withExtension: true }, async (chat) => {

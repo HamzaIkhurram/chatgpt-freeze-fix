@@ -15,7 +15,7 @@ ChatGPT Freeze Fix does not collect, send, store or sell any data. There is no a
 
 To do its job, the extension runs inside the ChatGPT page. Any script in that position could technically read the page, so here is exactly what this one uses:
 
-- **Widget updates.** It delays or skips messages between a widget and the page. It looks at the labels that identify the message type and at error text, not at the content of your chat.
+- **Widget messages.** It delays updates from a widget to the page. It looks at the labels and ID numbers that identify a message and at error text, not at the content of your chat.
 - **Clicks, key presses, pointer movement and scrolling.** It notes when they happen so widgets can respond quickly. It does not read which keys you press or what you type.
 - **Widget changes.** It notes which parts of a widget changed and whether they are on the screen, not what they say.
 

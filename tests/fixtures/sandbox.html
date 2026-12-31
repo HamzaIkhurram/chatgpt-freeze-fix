@@ -8,26 +8,41 @@
   window.addEventListener("message", ({ ports: [page] }) => {
     const liveCallbacks = [];
     let isPlaying = true;
+    let toggles = 0;
     let time = 0;
+    let version = 0;
     let lastCallbackId = 0;
+    let lastSent = {};
 
     const send = (message) => page.postMessage({ __oaiDilMessage: true, ...message });
+    const sendEvent = (data) => {
+      version += 1;
+      send({ kind: "event", event: "snapshot", data: { error: null, version, ...data } });
+    };
 
     const sendSnapshot = () => {
       lastCallbackId += 1;
       liveCallbacks.push(lastCallbackId);
       if (liveCallbacks.length > LIVE_CALLBACKS) liveCallbacks.shift();
-      send({ event: "snapshot", data: { isPlaying, time, callbackId: lastCallbackId } });
+      const current = { isPlaying, toggles, time, callbackId: lastCallbackId };
+      const changes = Object.entries(current).filter(([name, value]) => lastSent[name] !== value);
+      lastSent = current;
+      sendEvent({ operations: Object.fromEntries(changes) });
     };
 
-    page.onmessage = ({ data: { data } }) => {
-      if (!liveCallbacks.includes(data.id)) {
-        send({ kind: "response", error: { message: `Unknown DIL sandbox function ${data.id}.` } });
+    page.onmessage = ({ data: { id, data } }) => {
+      const callbackId = Number(data.id.replace("callback_", ""));
+      if (liveCallbacks.includes(callbackId)) {
+        isPlaying = !isPlaying;
+        toggles += 1;
+        sendSnapshot();
+        send({ kind: "response", id, result: undefined });
         return;
       }
-      isPlaying = !isPlaying;
-      send({ kind: "response", result: null });
-      sendSnapshot();
+      // Like ChatGPT's sandbox, always report the error in a snapshot, and in the response if asked.
+      const error = { message: `Unknown DIL sandbox function ${callbackId}.` };
+      sendEvent({ error });
+      send({ kind: "response", id, ...(data.propagateErrors ? { error } : { result: undefined }) });
     };
 
     setInterval(() => {

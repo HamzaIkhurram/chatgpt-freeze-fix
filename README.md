@@ -8,7 +8,7 @@ A small Chrome extension that stops animated ChatGPT widgets from freezing your 
 
 > Unofficial and temporary. Not affiliated with or endorsed by OpenAI.
 
-<img src="docs/assets/how-it-freezes.jpg" alt="Diagram: a hidden sandbox sends full copies of the reply to the ChatGPT page faster than the page can redraw them, so 919 updates are waiting" width="480">
+<img src="docs/assets/how-it-freezes.jpg" alt="Diagram: a hidden sandbox sends updates to the ChatGPT page faster than the page can redraw them, so 919 updates are waiting" width="480">
 
 ## Install
 
@@ -23,7 +23,7 @@ Needs Chrome 111 or later. Tested in Chrome on macOS.
 
 ## The problem
 
-When a ChatGPT reply contains an animated widget, the widget's code runs in a hidden sandbox. About 20 times a second, the sandbox sends the page a full copy of the reply's interface, and the page redraws all of it.
+When a ChatGPT reply contains an animated widget, the widget's code runs in a hidden sandbox. About 20 times a second, the sandbox sends the page an update, and the page redraws nearly the whole widget.
 
 A redraw can take about as long as the gap between updates. After one hiccup, old updates pile up and your clicks and scrolling wait behind them. A late click can also be rejected, because the button ID it carries has already expired.
 
@@ -31,17 +31,18 @@ A redraw can take about as long as the gap between updates. After one hiccup, ol
 
 ## What the extension does
 
-| Problem                                  | Fix                                                                        |
-| ---------------------------------------- | -------------------------------------------------------------------------- |
-| Old updates pile up                      | Draws only the newest one, since each is a complete picture                |
-| Widgets use most of the page's time      | Leaves time between redraws, and runs at full speed while you point at one |
-| Widgets you can't see keep redrawing     | One redraw a second off-screen, paused in a hidden tab                     |
-| Late clicks are rejected without a trace | Tries the rejected click again. It never ran, so it can't act twice        |
+| Problem                                  | Fix                                                                 |
+| ---------------------------------------- | ------------------------------------------------------------------- |
+| Old updates pile up                      | Applies everything that is waiting in one go, with a single redraw  |
+| Widgets use most of the page's time      | All widgets share 40% of it. One you are using runs at full speed   |
+| Widgets you can't see keep redrawing     | They take turns, with one redraw a second between them              |
+| Late clicks are rejected without a trace | Tries the rejected click again. It never ran, so it can't act twice |
 
 ## Limits
 
 - Each redraw is as heavy as before. There are just fewer of them.
 - It depends on how ChatGPT works internally, so a ChatGPT update can stop it working.
+- A repeated click isn't a real one to ChatGPT, so it may refuse actions that need a real click.
 
 ## Development
 
