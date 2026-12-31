@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ChatGPT Freeze Fix",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Stops animated ChatGPT widgets from freezing your chat. Unofficial. Collects no data.",
   "homepage_url": "https://github.com/HamzaIkhurram/chatgpt-freeze-fix",
   "minimum_chrome_version": "111",
