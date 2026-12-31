@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Chat with an animated widget</title>
+<style>
+  body { margin: 0; }
+  .widget { margin-top: 200px; }
+  .conversation { height: 4000px; }
+</style>
+<div class="widget" data-dil-response>
+  <button id="toggle">Pause</button>
+  <strong id="clock"></strong>
+</div>
+<div class="conversation"></div>
+<script>
+  const REDRAW_COST_MS = 45;
+  const toggle = document.querySelector("#toggle");
+  const clock = document.querySelector("#clock");
+  const { port1: page, port2: sandboxPort } = new MessageChannel();
+
+  window.redraws = 0;
+  let callbackId = null;
+
+  const blockMainThread = (ms) => {
+    const end = performance.now() + ms;
+    while (performance.now() < end);
+  };
+  window.blockMainThread = blockMainThread;
+
+  page.addEventListener("message", ({ data }) => {
+    if (data.event !== "snapshot") return;
+    blockMainThread(REDRAW_COST_MS);
+    window.redraws += 1;
+    callbackId = data.data.callbackId;
+    toggle.textContent = data.data.isPlaying ? "Pause" : "Play";
+    clock.textContent = data.data.time.toFixed(2);
+  });
+  page.start();
+
+  toggle.addEventListener("click", () => {
+    page.postMessage({ __oaiDilMessage: true, command: "trigger", data: { id: callbackId } });
+  });
+
+  const sandbox = document.createElement("iframe");
+  sandbox.hidden = true;
+  sandbox.src = "https://sandbox.test/";
+  sandbox.addEventListener("load", () => {
+    sandbox.contentWindow.postMessage("connect", "*", [sandboxPort]);
+  });
+  document.body.append(sandbox);
+</script>

@@ -1,0 +1,63 @@
+# ChatGPT Freeze Fix
+
+[![Tests](https://github.com/HamzaIkhurram/chatgpt-freeze-fix/actions/workflows/test.yml/badge.svg)](https://github.com/HamzaIkhurram/chatgpt-freeze-fix/actions/workflows/test.yml)
+
+A small Chrome extension that stops animated ChatGPT widgets from freezing your chat.
+
+**It collects nothing, sends nothing and stores nothing.** It asks for no extra permissions and runs only on `chatgpt.com`. [See how to check that yourself.](PRIVACY.md)
+
+> Unofficial and temporary. Not affiliated with or endorsed by OpenAI.
+
+<img src="docs/assets/how-it-freezes.jpg" alt="Diagram: a hidden sandbox sends full copies of the reply to the ChatGPT page faster than the page can redraw them, so 919 updates are waiting" width="480">
+
+## Install
+
+1. [Download the ZIP](https://github.com/HamzaIkhurram/chatgpt-freeze-fix/archive/refs/heads/main.zip) and unzip it. Keep the folder, because Chrome loads the extension from there.
+2. Open `chrome://extensions` and turn on **Developer mode**.
+3. Click **Load unpacked** and choose the `extension` folder inside the unzipped folder.
+4. Reload your ChatGPT tabs.
+
+To uninstall, click **Remove** on the same page and reload ChatGPT.
+
+Needs Chrome 111 or later. Tested in Chrome on macOS.
+
+## The problem
+
+When a ChatGPT reply contains an animated widget, the widget's code runs in a hidden sandbox. About 20 times a second, the sandbox sends the page a full copy of the reply's interface, and the page redraws all of it.
+
+A redraw can take about as long as the gap between updates. After one hiccup, old updates pile up and your clicks and scrolling wait behind them. A late click can also be rejected, because the button ID it carries has already expired.
+
+[Read the full analysis](docs/root-cause.md), including a suggested fix for OpenAI.
+
+## What the extension does
+
+| Problem                                  | Fix                                                                        |
+| ---------------------------------------- | -------------------------------------------------------------------------- |
+| Old updates pile up                      | Draws only the newest one, since each is a complete picture                |
+| Widgets use most of the page's time      | Leaves time between redraws, and runs at full speed while you point at one |
+| Widgets you can't see keep redrawing     | One redraw a second off-screen, paused in a hidden tab                     |
+| Late clicks are rejected without a trace | Tries the rejected click again. It never ran, so it can't act twice        |
+
+## Limits
+
+- Each redraw is as heavy as before. There are just fewer of them.
+- It depends on how ChatGPT works internally, so a ChatGPT update can stop it working.
+
+## Development
+
+Needs Node.js 22 or later and Google Chrome.
+
+```bash
+npm ci
+npm test
+```
+
+The tests install the extension in a clean Chrome profile and open a [test page](tests/fixtures) that recreates the bug. They check that the page fails without the extension and works with it.
+
+```text
+extension/   The extension: a manifest, one script and icons
+tests/       Browser and privacy tests
+docs/        Root cause analysis
+```
+
+[How the code works](docs/architecture.md)
