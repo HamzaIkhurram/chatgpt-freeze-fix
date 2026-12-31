@@ -20,6 +20,24 @@ const scenario = (name, options, run) =>
     }
   });
 
+/** Two widgets that the page can just keep up with, until a slider asks for more redraws. */
+const TWO_LIGHT_WIDGETS = { widgets: 2, redrawCost: 20 };
+const HARD_DRAG = [150, 20, 280, 60, 10, 290, 40, 280, 20, 290, 10, 280, 30, 290, 20, 217];
+
+/** Drags the slider of one widget while another plays far below, then goes there to pause it. */
+const pauseAfterDraggingAnother = async (chat) => {
+  await chat.moveLastWidgetAway();
+  await chat.scrollToWidget(1);
+  for (const label of ["Play", "Pause"]) {
+    await chat.clickToggle({ widget: 1, timeout: 2000 });
+    assert.equal(await chat.toggleLabel(1), label, "the button already failed before the drag");
+  }
+  await chat.scrollToWidget(0);
+  await chat.dragSlider({ through: HARD_DRAG, release: true });
+  await chat.scrollToWidget(1);
+  return chat.clickToggle({ widget: 1, timeout: 3000 });
+};
+
 describe("without the extension", { concurrency: MAX_BROWSERS }, () => {
   scenario("a click after a stall is lost", { withExtension: false }, async (chat) => {
     await chat.stall(STALL_MS);
@@ -31,6 +49,16 @@ describe("without the extension", { concurrency: MAX_BROWSERS }, () => {
     await chat.scrollWidgetOffscreen();
     assert.ok((await chat.redrawsPerSecond({ over: 3000 })) > 10);
   });
+
+  scenario(
+    "dragging a slider breaks the pause button of a widget playing below",
+    { withExtension: false, ...TWO_LIGHT_WIDGETS },
+    async (chat) => {
+      const { tookEffect } = await pauseAfterDraggingAnother(chat);
+      assert.equal(tookEffect, false);
+      assert.equal(await chat.toggles(1), 2);
+    },
+  );
 });
 
 describe("with the extension", { concurrency: MAX_BROWSERS }, () => {
@@ -61,9 +89,8 @@ describe("with the extension", { concurrency: MAX_BROWSERS }, () => {
     { withExtension: true, widgets: 2 },
     async (chat) => {
       await chat.leaveWidgets();
+      await chat.moveLastWidgetAway();
       const redraws = await chat.evaluate(async () => {
-        document.querySelectorAll(".widget")[1].style.marginTop = "3000px";
-        window.dispatchEvent(new Event("scroll"));
         await new Promise((resolve) => setTimeout(resolve, 1500));
         const before = window.widgets.map((widget) => widget.redraws);
         await new Promise((resolve) => setTimeout(resolve, 5000));
@@ -132,6 +159,18 @@ describe("with the extension", { concurrency: MAX_BROWSERS }, () => {
     assert.ok(late <= 3, `the slider kept moving ${late} times`);
     assert.equal(await chat.sliderValue(), 217);
   });
+
+  scenario(
+    "dragging a slider leaves the pause button of a widget playing below working",
+    { withExtension: true, ...TWO_LIGHT_WIDGETS },
+    async (chat) => {
+      const { latency } = await pauseAfterDraggingAnother(chat);
+      assert.ok(latency < 1000, `click took ${latency} ms`);
+      assert.equal(await chat.toggleLabel(1), "Play");
+      assert.equal(await chat.toggles(1), 3);
+      assert.equal(await chat.sliderValue(), 217);
+    },
+  );
 
   scenario("a widget sweeps through a fast slider move", { withExtension: true }, async (chat) => {
     const values = await chat.flickSlider();

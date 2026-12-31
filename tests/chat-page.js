@@ -66,28 +66,28 @@ export class ChatPage {
     );
   }
 
-  async clickToggle({ timeout }) {
-    const before = await withDeadline(this.toggleLabel(), timeout);
+  async clickToggle({ timeout, widget = 0 }) {
+    const before = await withDeadline(this.toggleLabel(widget), timeout);
     if (!before) return LOST_CLICK;
     const startedAt = performance.now();
     const elapsed = () => performance.now() - startedAt;
 
     await withDeadline(this.#page.mouse.click(TOGGLE_LABEL.x, TOGGLE_LABEL.y), timeout);
     while (elapsed() < timeout) {
-      const label = await withDeadline(this.toggleLabel(), timeout - elapsed());
+      const label = await withDeadline(this.toggleLabel(widget), timeout - elapsed());
       if (label && label !== before) return { tookEffect: true, latency: elapsed() };
       await sleep(POLL_INTERVAL_MS);
     }
     return LOST_CLICK;
   }
 
-  toggleLabel() {
-    return this.evaluate(() => window.widgets[0].label);
+  toggleLabel(widget = 0) {
+    return this.evaluate((index) => window.widgets[index].label, widget);
   }
 
   /** How many times the button's action really ran. */
-  toggles() {
-    return this.evaluate(() => window.widgets[0].toggles);
+  toggles(widget = 0) {
+    return this.evaluate((index) => window.widgets[index].toggles, widget);
   }
 
   /** Clicks the icon in the button. The sandbox rejects the first few attempts. */
@@ -106,7 +106,7 @@ export class ChatPage {
   }
 
   /** Sweeps through the values as fast as a mouse reports, without waiting for the page. */
-  async dragSlider({ through }) {
+  async dragSlider({ through, release = false }) {
     const { mouse } = this.#page;
     const [start, ...stops] = through;
     await mouse.move(SLIDER.left + start, SLIDER.y);
@@ -122,6 +122,7 @@ export class ChatPage {
       from = to;
     }
     await Promise.all(moves);
+    if (release) await mouse.up();
     return this.#redrawsUntilSettled();
   }
 
@@ -192,6 +193,22 @@ export class ChatPage {
     isTyping = false;
     await typing;
     return result;
+  }
+
+  /** Puts the last widget far below the others, as in a long answer. */
+  moveLastWidgetAway() {
+    return this.evaluate(() => {
+      document.querySelector(".widget:last-child").style.marginTop = "3000px";
+      window.dispatchEvent(new Event("scroll"));
+    });
+  }
+
+  /** Scrolls a widget to where the first one is at the start, so the pointer finds its parts. */
+  async scrollToWidget(widget) {
+    await this.evaluate((index) => {
+      const elements = document.querySelectorAll(".widget");
+      window.scrollTo(0, elements[index].offsetTop - elements[0].offsetTop);
+    }, widget);
   }
 
   async scrollWidgetOffscreen() {
