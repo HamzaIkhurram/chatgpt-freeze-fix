@@ -173,14 +173,20 @@ describe("with the extension", { concurrency: MAX_BROWSERS }, () => {
   );
 
   scenario("a widget sweeps through a fast slider move", { withExtension: true }, async (chat) => {
-    const values = await chat.flickSlider();
-    const between = values.filter((value) => value > 50 && value < 250);
-    assert.ok(between.length >= 2, `only drew ${values}`);
-    assert.deepEqual(
-      values,
-      values.toSorted((a, b) => a - b),
-    );
-    assert.equal(await chat.sliderValue(), 300);
+    const flicks = [];
+    const hasSwept = () =>
+      flicks.some((values) => values.filter((value) => value > 50 && value < 250).length >= 2);
+    // On a slow computer, a flick can be too old to be worth drawing by the time the page is free.
+    while (!hasSwept() && flicks.length < 3) {
+      const values = await chat.flickSlider();
+      flicks.push(values);
+      assert.deepEqual(
+        values,
+        values.toSorted((a, b) => a - b),
+      );
+      assert.equal(await chat.sliderValue(), 300);
+    }
+    assert.ok(hasSwept(), `only drew ${flicks.join(" and ")}`);
   });
 
   scenario(

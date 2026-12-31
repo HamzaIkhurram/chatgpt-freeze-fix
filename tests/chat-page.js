@@ -19,6 +19,8 @@ const EMPTY_SPACE = { x: 400, y: 500 };
 const MOVE_INTERVAL_MS = 8;
 const MOVES_PER_SWEEP = 25;
 const MOVES_PER_FLICK = 10;
+const FLICK_STALL_MS = 150;
+const STALL_START_MS = 30;
 const KEY_INTERVAL_MS = 100;
 const CLICK_SETTLE_MS = 700;
 const POLL_INTERVAL_MS = 20;
@@ -126,20 +128,26 @@ export class ChatPage {
     return this.#redrawsUntilSettled();
   }
 
-  /** Moves the slider from end to end in under a tenth of a second. Returns the values drawn. */
+  /**
+   * Moves the slider from end to end in about a tenth of a second, while the page is too busy to
+   * notice, so Chrome merges the moves into one. Returns the values drawn.
+   */
   async flickSlider() {
     const { mouse } = this.#page;
     await mouse.move(SLIDER.left, SLIDER.y);
     await mouse.down();
     await sleep(CLICK_SETTLE_MS);
     const drawn = this.#drawnValues();
+    const stalled = this.stall(FLICK_STALL_MS);
+    await sleep(STALL_START_MS);
     const moves = [];
     for (let step = 1; step <= MOVES_PER_FLICK; step += 1) {
       const value = Math.round((SLIDER.length * step) / MOVES_PER_FLICK);
       moves.push(mouse.move(SLIDER.left + value, SLIDER.y));
       await sleep(MOVE_INTERVAL_MS);
     }
-    await Promise.all(moves);
+    await Promise.all([stalled, ...moves]);
+    await mouse.up();
     return drawn;
   }
 
