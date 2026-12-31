@@ -10,7 +10,7 @@ It only helps with replies that contain an animated widget. It does not speed up
 
 > Unofficial and temporary. Not affiliated with or endorsed by OpenAI.
 
-<img src="docs/assets/how-it-freezes.jpg" alt="Diagram: a hidden sandbox sends updates to the ChatGPT page faster than the page can redraw them, so 919 updates are waiting" width="480">
+<img src="docs/assets/how-it-works.png" alt="Diagram. Without the extension, a widget sends an update every 50 ms, 919 updates pile up, the page redraws once for each and clicks get lost. With the extension, updates are held and delivered in one go, so the page redraws once for all of them and clicks work. No update is skipped." width="600">
 
 ## Install
 
